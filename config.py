@@ -24,19 +24,31 @@ OUTPUT_FOLDER       = os.path.join(BASE_DIR, 'static', 'outputs')
 RESULTS_DIR         = os.path.join(BASE_DIR, 'results')
 MODEL_DIR           = os.path.join(BASE_DIR, 'model')
 MODEL_WEIGHTS_PATH  = os.path.join(MODEL_DIR, 'weights.pth')
+YOLO_WEIGHTS_PATH   = os.path.join(MODEL_DIR, 'yolov8n.pt')
+YOLO_HEAD_WEIGHTS_PATH = os.path.join(MODEL_DIR, 'yolov8s-head.pt')
 TRAINING_META_PATH  = os.path.join(MODEL_DIR, 'training_metadata.json')
 EVALUATION_METRICS_PATH = os.path.join(RESULTS_DIR, 'metrics.json')
 DATABASE_PATH       = os.path.join(BASE_DIR, 'crowdsense.db')
 DATASET_PATH        = os.path.join(BASE_DIR, 'data', 'ShanghaiTech')
 
-# ── Model Metadata ─────────────────────────────────────────────────────────
-MODEL_NAME    = "MCNN"
-MODEL_VERSION = "1.0.0"
+# ── Model Metadata & Hybrid Inference Settings ─────────────────────────────
+MODEL_NAME    = "CSRNet"
+MODEL_VERSION = "1.1.0"
+
+# Hybrid Person-Detector + Density-Map Routing
+YOLO_CONF_THRESHOLD      = 0.25
+YOLO_IOU_THRESHOLD       = 0.45
+YOLO_IMGSZ               = 960
+HYBRID_DENSE_THRESHOLD   = 60     # Switch to density net when YOLO detects >= 60 people
+HYBRID_CSRNET_P99        = 0.0021 # 99th-percentile density peak threshold for congested crowds
+HYBRID_CSRNET_STD        = 0.00038
+HYBRID_CSRNET_MIN_SUM    = 120.0
+MAX_INFER_DIM            = 640    # Max side for aspect-preserving CSRNet/MCNN inference
 
 # ── Upload & Security Settings ─────────────────────────────────────────────
-MAX_FILE_SIZE            = 16 * 1024 * 1024          # 16 MB limit
+MAX_FILE_SIZE            = 50 * 1024 * 1024          # 50 MB image limit (matches UI)
 MAX_VIDEO_SIZE           = 100 * 1024 * 1024         # 100 MB video limit
-ALLOWED_EXTENSIONS       = {'jpg', 'jpeg', 'png', 'webp'}
+ALLOWED_EXTENSIONS       = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
 ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'avi', 'mov', 'webm', 'mkv'}
 
 # Minimum and maximum allowable image dimensions for processing

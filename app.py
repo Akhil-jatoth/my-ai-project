@@ -22,6 +22,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 import os
 import cv2
+import math
 import uuid
 import json
 import sqlite3
@@ -29,7 +30,7 @@ import logging
 import traceback
 import numpy as np
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageOps
 import base64
 import time
 
@@ -47,7 +48,7 @@ log = logging.getLogger('crowdsense')
 
 # ── Flask Application Initialisation ───────────────────────────────────────
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = config.MAX_FILE_SIZE
+app.config['MAX_CONTENT_LENGTH'] = config.MAX_VIDEO_SIZE
 
 os.makedirs(config.UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(config.OUTPUT_FOLDER, exist_ok=True)
@@ -437,15 +438,26 @@ def calculate_estimation_reliability(density_map: np.ndarray, quality_info: dict
 
 # ── Phase 8: Uncertainty Bounds ────────────────────────────────────────────
 
-def calculate_uncertainty(count: int, reliability: int, is_trained: bool, eval_mae: float = None) -> tuple[int, tuple[int, int]]:
+def calculate_uncertainty(count: int, reliability: int, is_trained: bool,
+                          eval_mae: float = None, tta_uncertainty: dict = None) -> tuple[int, tuple[int, int]]:
     """
     Compute uncertainty bounds for the estimated crowd count.
+    Uses empirical TTA spread when available so uncertainty scales realistically
+    with the scene instead of returning a fixed global dataset MAE.
     Returns:
         delta       : int (uncertainty +/- value)
         bound_range : (lower_bound, upper_bound)
     """
-    if is_trained and eval_mae is not None and eval_mae > 0:
-        delta = max(2, int(round(eval_mae)))
+    if tta_uncertainty is not None:
+        tta_margin = float(tta_uncertainty.get('margin_of_error', 0.0))
+        if count == 0 and float(tta_uncertainty.get('mean_count', 0.0)) < 0.5:
+            delta = 0
+        else:
+            delta = max(1, int(round(max(tta_margin, count * 0.05))))
+    elif is_trained and eval_mae is not None and eval_mae > 0:
+        rel_frac = float(reliability) / 100.0
+        scale_factor = 0.06 + 0.14 * (1.0 - rel_frac)
+        delta = max(1, int(round(min(float(eval_mae), max(2.0, count * scale_factor))))) if count > 0 else 0
     else:
         rel_frac = float(reliability) / 100.0
         # Heuristic error scale: lower reliability -> wider uncertainty bound
@@ -457,11 +469,11 @@ def calculate_uncertainty(count: int, reliability: int, is_trained: bool, eval_m
     return delta, (lower, upper)
 
 
-def calculate_tta_uncertainty(image_path: str, predictor=None) -> dict:
+def calculate_tta_uncertainty(image_path: str, predictor=None, force_mode: str = None) -> dict:
     """
     Test-Time Augmentation (TTA) for empirical uncertainty quantification.
-    Evaluates 4 spatial perturbations:
-      1. Original input
+    Evaluates 4 spatial perturbations in memory (no temp disk I/O):
+      1. Original input (scale 1.0x)
       2. Horizontal reflection (flip)
       3. Scale 0.9x
       4. Scale 1.1x
@@ -470,35 +482,39 @@ def calculate_tta_uncertainty(image_path: str, predictor=None) -> dict:
     counts = []
     try:
         with Image.open(image_path) as base_img:
-            base_rgb = base_img.convert('RGB')
-            orig_w, orig_h = base_rgb.size
+            base_rgb = ImageOps.exif_transpose(base_img).convert('RGB')
+            flipped_rgb = base_rgb.transpose(Image.FLIP_LEFT_RIGHT)
 
-            variants = [
-                base_rgb,
-                base_rgb.transpose(Image.FLIP_LEFT_RIGHT),
-                base_rgb.resize((max(32, int(orig_w * 0.9)), max(32, int(orig_h * 0.9))), Image.BILINEAR),
-                base_rgb.resize((int(orig_w * 1.1), int(orig_h * 1.1))),
-            ]
-
-            temp_var_path = os.path.join(config.UPLOAD_FOLDER, f"temp_tta_{uuid.uuid4().hex[:8]}.jpg")
-            for var_img in variants:
-                var_img.save(temp_var_path, 'JPEG')
-                if predictor is not None and predictor.trained_model:
-                    res = predictor.predict(temp_var_path)
+            if predictor is not None and predictor.trained_model:
+                perturbations = [
+                    (base_rgb, 1.0),
+                    (flipped_rgb, 1.0),
+                    (base_rgb, 0.9),
+                    (base_rgb, 1.1),
+                ]
+                for var_img, sc in perturbations:
+                    res = predictor.predict(var_img, scale_factor=sc, force_mode=force_mode)
                     counts.append(float(res['raw_count']))
-                else:
-                    _, raw_c, _ = generate_cv_fallback_density(temp_var_path)
+            else:
+                orig_w, orig_h = base_rgb.size
+                variants = [
+                    base_rgb,
+                    flipped_rgb,
+                    base_rgb.resize((max(32, int(orig_w * 0.9)), max(32, int(orig_h * 0.9))), Image.BILINEAR),
+                    base_rgb.resize((int(orig_w * 1.1), int(orig_h * 1.1)), Image.BILINEAR),
+                ]
+                for var_img in variants:
+                    bgr = cv2.cvtColor(np.array(var_img), cv2.COLOR_RGB2BGR)
+                    _, raw_c, _ = generate_cv_fallback_density(bgr)
                     counts.append(float(raw_c))
-            if os.path.exists(temp_var_path):
-                os.remove(temp_var_path)
     except Exception as exc:
         log.warning(f"TTA uncertainty estimation fallback: {exc}")
 
     if not counts:
-        counts = [100.0]
+        counts = [0.0]
 
     mu = float(np.mean(counts))
-    sigma = float(np.std(counts, ddof=1)) if len(counts) > 1 else max(1.0, mu * 0.05)
+    sigma = float(np.std(counts, ddof=1)) if len(counts) > 1 else max(0.0, mu * 0.05)
     ci_margin = 1.96 * sigma
     ci_low = max(0.0, mu - ci_margin)
     ci_high = mu + ci_margin
@@ -601,6 +617,42 @@ def generate_heatmap_overlay(original_path: str, density_map: np.ndarray, output
         return True
     except Exception as exc:
         log.error(f"Heatmap generation error: {exc}")
+        return False
+
+
+def generate_annotated_boxes_image(original_path: str, detections: list, output_path: str) -> bool:
+    """
+    Render numbered green bounding boxes onto the original photograph so users
+    can visually audit every detected head or person.
+    """
+    try:
+        img = cv2.imread(original_path)
+        if img is None:
+            return False
+
+        if detections:
+            h, w = img.shape[:2]
+            band = max(25, int(round(h * 0.05)))
+            sorted_boxes = sorted(
+                detections,
+                key=lambda b: (int(((b[1] + b[3]) * 0.5) // band), (b[0] + b[2]) * 0.5),
+            )
+            thickness = max(1, min(3, int(round(max(w, h) / 700.0))))
+            font_scale = max(0.32, min(0.65, max(w, h) / 3200.0))
+            for idx, (x1, y1, x2, y2, _sc) in enumerate(sorted_boxes, 1):
+                ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+                cv2.rectangle(img, (ix1, iy1), (ix2, iy2), (0, 230, 64), thickness)
+                cx = int(round((ix1 + ix2) * 0.5))
+                cy = int(round((iy1 + iy2) * 0.5))
+                cv2.putText(
+                    img, str(idx), (max(2, cx - 9), max(12, cy + 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 255), 1, cv2.LINE_AA
+                )
+
+        cv2.imwrite(output_path, img)
+        return True
+    except Exception as exc:
+        log.error(f"Annotated box rendering error: {exc}")
         return False
 
 
@@ -724,19 +776,25 @@ def predict():
 
     # 5. Dual-Mode Inference
     t_infer_start = time.perf_counter()
+    detections = []
     try:
         if PYTORCH_AVAILABLE and predictor is not None and predictor.trained_model:
             result = predictor.predict(upload_path)
             density_map = result['density_map']
             crowd_count = result['count']
             raw_count   = result['raw_count']
+            detections  = result.get('detections', [])
             mode        = 'trained'
             arch_name = predictor.model_name if predictor else 'MCNN'
+            active_engine = result.get('active_engine', predictor.active_architecture_label)
             model_info  = {
-                "name": arch_name,
+                "name": active_engine,
+                "backbone": arch_name,
                 "version": config.MODEL_VERSION,
-                "type": f"Neural Network ({arch_name})",
-                "weights_loaded": True,
+                "type": f"Hybrid Neural Engine ({active_engine})",
+                "weights_loaded": predictor.weights_loaded,
+                "detector_loaded": predictor.detector_loaded,
+                "detections_count": len(detections),
                 "device": predictor.device
             }
         else:
@@ -747,6 +805,7 @@ def predict():
                 "version": "1.0.0",
                 "type": "Heuristic Feature Extractor",
                 "weights_loaded": False,
+                "detections_count": 0,
                 "device": "cpu"
             }
     except Exception as exc:
@@ -757,10 +816,16 @@ def predict():
 
     timings['inference_ms'] = round((time.perf_counter() - t_infer_start) * 1000.0, 2)
 
-    # 6. Analytics computation
+    # 6. Analytics computation & TTA uncertainty
     t_analytics_start = time.perf_counter()
     level = classify_density(crowd_count)
     reliability = calculate_estimation_reliability(density_map, quality_info)
+
+    # Empirical Uncertainty via Test-Time Augmentation (Phase 4)
+    tta_force_mode = None
+    if mode == 'trained':
+        tta_force_mode = 'dense' if 'Dense Mode' in str(model_info.get('name', '')) else 'detector'
+    tta_uncertainty = calculate_tta_uncertainty(upload_path, predictor=predictor, force_mode=tta_force_mode)
 
     eval_mae = None
     if os.path.exists(config.EVALUATION_METRICS_PATH):
@@ -772,7 +837,8 @@ def predict():
             pass
 
     uncertainty_delta, uncertainty_bounds = calculate_uncertainty(
-        crowd_count, reliability, is_trained=(mode == 'trained'), eval_mae=eval_mae
+        crowd_count, reliability, is_trained=(mode == 'trained'),
+        eval_mae=eval_mae, tta_uncertainty=tta_uncertainty
     )
 
     high_density_zones = detect_high_density_zones(density_map)
@@ -802,15 +868,20 @@ def predict():
     density_npy_path = os.path.join(config.OUTPUT_FOLDER, f"{analysis_id}_density.npy")
     np.save(density_npy_path, density_map)
 
-    # Real Uncertainty via Test-Time Augmentation (Phase 4)
-    tta_uncertainty = calculate_tta_uncertainty(upload_path, predictor=predictor)
-
     heatmap_name = safe_name.rsplit('.', 1)[0] + '_heatmap.png'
     heatmap_path = os.path.join(config.OUTPUT_FOLDER, heatmap_name)
     heatmap_ok = generate_heatmap_overlay(upload_path, density_map, heatmap_path)
     if not heatmap_ok:
         import shutil
         shutil.copy2(upload_path, heatmap_path)
+
+    annotated_b64 = None
+    used_dense_mode = 'Dense Mode' in str(model_info.get('name', ''))
+    if mode == 'trained' and not used_dense_mode:
+        boxes_name = safe_name.rsplit('.', 1)[0] + '_boxes.png'
+        boxes_path = os.path.join(config.OUTPUT_FOLDER, boxes_name)
+        if generate_annotated_boxes_image(upload_path, detections, boxes_path):
+            annotated_b64 = image_to_base64(boxes_path)
 
     try:
         original_b64 = image_to_base64(upload_path)
@@ -903,8 +974,9 @@ def predict():
         "alert_message": alert_msg,
 
         # Visualizations
-        "original_image": f"data:image/png;base64,{original_b64}",
-        "heatmap_image":  f"data:image/png;base64,{heatmap_b64}",
+        "original_image":  f"data:image/png;base64,{original_b64}",
+        "heatmap_image":   f"data:image/png;base64,{heatmap_b64}",
+        "annotated_image": f"data:image/png;base64,{annotated_b64}" if annotated_b64 else None,
         "timestamp": datetime.now().isoformat(),
 
         # Backward compatibility aliases for existing UI and scripts
@@ -963,17 +1035,21 @@ def health():
         validation_status = f"{model_arch} — Weights unavailable"
 
     return jsonify({
-        'status':            'healthy',
-        'model':             model_status['model_name'],
-        'model_version':     config.MODEL_VERSION,
-        'mode':              model_status['mode'],
-        'weights_loaded':    model_status['weights_loaded'],
-        'validation_status': validation_status,
-        'device':            model_status['device'],
-        'database':          db_status,
-        'training_meta':     model_status.get('training_meta'),
-        'model_loaded':      model_status['weights_loaded'],
-        'device_label':      'CUDA (GPU)' if model_status['device'] == 'cuda' else 'CPU',
+        'status':                    'healthy',
+        'model':                     model_status['model_name'],
+        'active_architecture':       model_status.get('active_architecture', model_status['model_name']),
+        'model_version':             config.MODEL_VERSION,
+        'mode':                      model_status['mode'],
+        'weights_loaded':            model_status['weights_loaded'],
+        'detector_loaded':           model_status.get('detector_loaded', False),
+        'detector_name':             model_status.get('detector_name'),
+        'density_weights_verified':  model_status.get('density_weights_verified', False),
+        'validation_status':         validation_status,
+        'device':                    model_status['device'],
+        'database':                  db_status,
+        'training_meta':             model_status.get('training_meta'),
+        'model_loaded':              model_status['weights_loaded'] or model_status.get('detector_loaded', False),
+        'device_label':              'CUDA (GPU)' if model_status['device'] == 'cuda' else 'CPU',
     })
 
 
@@ -1158,6 +1234,7 @@ def predict_video():
     time_series = []
     duration_sec = 0.0
 
+    cap = None
     try:
         cap = cv2.VideoCapture(temp_video_path)
         if not cap.isOpened():
@@ -1175,38 +1252,61 @@ def predict_video():
             step_frames = max(1, total_frames // 120)
 
         frame_idx = 0
-        temp_frame_path = os.path.join(config.UPLOAD_FOLDER, f"temp_frame_{req_id}.jpg")
+        sampled_count = 0
 
-        while cap.isOpened() and frame_idx < total_frames:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                break
+        if total_frames > 0:
+            while cap.isOpened() and frame_idx < total_frames and sampled_count < 120:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
 
-            timestamp_sec = round(frame_idx / fps, 2)
-            cv2.imwrite(temp_frame_path, frame)
+                timestamp_sec = round(frame_idx / fps, 2)
+                if PYTORCH_AVAILABLE and predictor is not None and predictor.trained_model:
+                    pil_frame = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    res = predictor.predict(pil_frame)
+                    cnt = float(res['raw_count'])
+                else:
+                    _, cnt, _ = generate_cv_fallback_density(frame)
 
-            if PYTORCH_AVAILABLE and predictor is not None and predictor.trained_model:
-                res = predictor.predict(temp_frame_path)
-                cnt = float(res['raw_count'])
-            else:
-                _, cnt, _ = generate_cv_fallback_density(temp_frame_path)
-
-            time_series.append({
-                "timestamp": timestamp_sec,
-                "count": round(cnt, 1),
-                "frame_index": frame_idx
-            })
-
-            frame_idx += step_frames
-
-        cap.release()
-        if os.path.exists(temp_frame_path):
-            os.remove(temp_frame_path)
+                time_series.append({
+                    "timestamp": timestamp_sec,
+                    "count": round(cnt, 1),
+                    "frame_index": frame_idx
+                })
+                sampled_count += 1
+                frame_idx += step_frames
+        else:
+            # Sequential fallback for streamable videos (e.g. WebM) without frame count metadata
+            while cap.isOpened() and sampled_count < 120:
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
+                if frame_idx % step_frames == 0:
+                    timestamp_sec = round(frame_idx / fps, 2)
+                    if PYTORCH_AVAILABLE and predictor is not None and predictor.trained_model:
+                        pil_frame = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                        res = predictor.predict(pil_frame)
+                        cnt = float(res['raw_count'])
+                    else:
+                        _, cnt, _ = generate_cv_fallback_density(frame)
+                    time_series.append({
+                        "timestamp": timestamp_sec,
+                        "count": round(cnt, 1),
+                        "frame_index": frame_idx
+                    })
+                    sampled_count += 1
+                frame_idx += 1
+            duration_sec = frame_idx / fps if frame_idx > 0 else 0.0
 
     finally:
+        if cap is not None:
+            cap.release()
         if os.path.exists(temp_video_path):
-            os.remove(temp_video_path)
+            try:
+                os.remove(temp_video_path)
+            except OSError:
+                pass
 
     if not time_series:
         return jsonify({'success': False, 'error': 'Could not extract any valid video frames.'}), 400
@@ -1237,7 +1337,7 @@ def predict_video():
 def file_too_large(e):
     return jsonify({
         'success': False,
-        'error': f'Payload exceeds maximum allowable file size of {config.MAX_FILE_SIZE // (1024*1024)} MB.'
+        'error': f'Payload exceeds maximum allowable upload size of {config.MAX_VIDEO_SIZE // (1024*1024)} MB.'
     }), 413
 
 

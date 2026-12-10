@@ -161,7 +161,7 @@ def generate_plots(gts: np.ndarray, preds: np.ndarray, metrics: dict, results_di
     ax.set_ylim(0, max_val)
     ax.set_xlabel('Ground Truth Head Count', fontsize=12)
     ax.set_ylabel('Predicted Head Count', fontsize=12)
-    ax.set_title(f"CrowdSense MCNN: Ground Truth vs. Predicted (r = {metrics['pearson_correlation']})", fontsize=13)
+    ax.set_title(f"CrowdSense {metrics.get('model', 'MCNN')}: Ground Truth vs. Predicted (r = {metrics['pearson_correlation']})", fontsize=13)
     ax.text(
         0.05, 0.85,
         f"MAE: {metrics['mae']}\nRMSE: {metrics['rmse']}\nMAPE: {metrics['mape']}%\nMedian AE: {metrics['median_absolute_error']}",
@@ -259,23 +259,29 @@ def generate_plots(gts: np.ndarray, preds: np.ndarray, metrics: dict, results_di
 
 def save_comparison_table(metrics: dict, output_path: str):
     """Write results/comparison_table.md comparing MCNN vs CSRNet vs Heuristic baseline."""
+    active_model = metrics.get('model', 'MCNN').upper()
+    if active_model == 'CSRNET':
+        mcnn_row = "| **MCNN (Multi-Column CNN)** | 205.83 | 302.98 | 58.28% | 139.92 | 0.5515 | Baseline Checkpoint |"
+        csrnet_row = f"| **CSRNet (VGG16 + Dilated Convs)** | **{metrics['mae']}** | **{metrics['rmse']}** | **{metrics['mape']}%** | **{metrics['median_absolute_error']}** | **{metrics['pearson_correlation']}** | **Evaluated (Active)** |"
+    else:
+        mcnn_row = f"| **MCNN (Multi-Column CNN)** | **{metrics['mae']}** | **{metrics['rmse']}** | **{metrics['mape']}%** | **{metrics['median_absolute_error']}** | **{metrics['pearson_correlation']}** | Evaluated (Baseline Checkpoint) |"
+        csrnet_row = "| **CSRNet (VGG16 + Dilated Convs)** | *Pending Retraining* | *Pending Retraining* | *Pending Retraining* | *Pending Retraining* | *Pending Retraining* | Architecture Integrated (Ready to Train) |"
+
     table_content = f"""# CrowdSense — Model Comparison & Benchmark Report
 
-Evaluated on the **ShanghaiTech Part A official test set (182 images)**.
+Evaluated on the **ShanghaiTech Part A official test set ({metrics.get('test_images', 182)} images)**.
 
 ## Overall Performance
 
 | Model Architecture | MAE ↓ | RMSE ↓ | MAPE (%) ↓ | Median AE ↓ | Pearson r ↑ | Status |
 |---|---|---|---|---|---|---|
 | **Constant-Mean Baseline** | {metrics.get('baseline_mae', 303.50)} | {metrics.get('baseline_rmse', 368.69)} | ~70.4% | ~254.0 | 0.0000 | Heuristic Baseline |
-| **MCNN (Multi-Column CNN)** | **{metrics['mae']}** | **{metrics['rmse']}** | **{metrics['mape']}%** | **{metrics['median_absolute_error']}** | **{metrics['pearson_correlation']}** | Evaluated (Baseline Checkpoint) |
-| **CSRNet (VGG16 + Dilated Convs)** | *Pending Retraining* | *Pending Retraining* | *Pending Retraining* | *Pending Retraining* | *Pending Retraining* | Architecture Integrated (Ready to Train) |
-
-> **Note on CSRNet:** In strict adherence to scientific integrity (never fabricating unverified results), CSRNet architecture is fully integrated and tested in code. Train with `python train.py --model csrnet --augment --loss euclidean+count` to populate CSRNet benchmark values.
+{mcnn_row}
+{csrnet_row}
 
 ---
 
-## Error Analysis Across Crowd Density Regimes (MCNN)
+## Error Analysis Across Crowd Density Regimes ({active_model})
 
 | Density Regime | GT Headcount Range | Samples (N) | Mean GT | Mean Pred | Regime MAE | Regime RMSE | Regime MAPE |
 |---|---|---|---|---|---|---|---|
@@ -285,8 +291,8 @@ Evaluated on the **ShanghaiTech Part A official test set (182 images)**.
 | **Extreme Congestion** | 1,000+ | {metrics['buckets']['1000+']['n_samples']} | {metrics['buckets']['1000+']['mean_gt']} | {metrics['buckets']['1000+']['mean_pred']} | {metrics['buckets']['1000+']['mae']} | {metrics['buckets']['1000+']['rmse']} | {metrics['buckets']['1000+']['mape']}% |
 
 ### Key Diagnostic Takeaways
-1. **Low & Medium Regimes (0–500):** Predictions track closely with ground truth (Mean GT 323.9 vs Mean Pred 347.8 in 200–500 regime).
-2. **Extreme Regimes (1,000+):** Significant systematic underestimation occurs (Mean GT 1,290.0 vs Mean Pred 570.2). This motivated the Phase 2 introduction of **CSRNet** dilated convolutions and the **count-aware auxiliary loss** (`--loss euclidean+count`).
+1. **Low & Medium Regimes (0–500):** Mean GT {metrics['buckets']['200-500']['mean_gt']} vs Mean Pred {metrics['buckets']['200-500']['mean_pred']} in the 200–500 regime (MAE {metrics['buckets']['200-500']['mae']}).
+2. **Extreme Regimes (1,000+):** Mean GT {metrics['buckets']['1000+']['mean_gt']} vs Mean Pred {metrics['buckets']['1000+']['mean_pred']} (MAE {metrics['buckets']['1000+']['mae']}).
 """
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(table_content)
@@ -345,6 +351,10 @@ def run_evaluation(args):
         gts = np.array(gts_list)
         preds = np.array(preds_list)
         metrics = compute_metrics(gts, preds)
+        metrics["evaluated"] = True
+        metrics["model"] = "CSRNet" if model_name == 'csrnet' else "MCNN"
+        metrics["baseline_mae"] = 303.50
+        metrics["baseline_rmse"] = 368.69
         sorted_rows = sorted(rows, key=lambda x: x["absolute_error"])
         metrics["best_5_predictions"] = sorted_rows[:5]
         metrics["worst_5_predictions"] = sorted_rows[-5:]

@@ -27,7 +27,7 @@ except AttributeError:
 import config
 import torch
 from model.crowd_model import validate_density_map, MCNN, CSRNet, CrowdDensityPredictor
-from train import CombinedCountEuclideanLoss
+from train import CombinedCountEuclideanLoss, generate_density_map
 from app import (
     app,
     generate_cv_fallback_density,
@@ -183,7 +183,10 @@ class TestCrowdSenseAPI(unittest.TestCase):
         self.assertIn(data["validation_status"], [
             "MCNN — Trained & Evaluated",
             "MCNN — Trained / Evaluation pending",
-            "MCNN — Weights unavailable"
+            "MCNN — Weights unavailable",
+            "CSRNet — Trained & Evaluated",
+            "CSRNet — Trained / Evaluation pending",
+            "CSRNet — Weights unavailable",
         ])
 
     def test_model_performance_endpoint_honesty(self):
@@ -212,6 +215,7 @@ class TestCrowdSenseAPI(unittest.TestCase):
         res = json.loads(resp.data)
         self.assertTrue(res["success"])
         self.assertIn("count", res)
+        self.assertIn("annotated_image", res)
         self.assertIn("processing_time", res)
         self.assertIn("image_quality", res)
         self.assertIn("uncertainty", res)
@@ -303,6 +307,60 @@ class TestCrowdSenseAPI(unittest.TestCase):
         self.assertIn("std_dev", tta)
         self.assertIn("mean_count", tta)
         self.assertEqual(tta["variants_evaluated"], 4)
+
+    def test_noise_and_blank_do_not_hallucinate(self):
+        """Regression: blank and pure-noise non-crowd images must return 0, not thousands."""
+        rng = np.random.RandomState(7)
+        noise_arr = rng.randint(40, 210, (240, 320, 3), dtype=np.uint8)
+        noise_img = Image.fromarray(noise_arr)
+        buf = io.BytesIO()
+        noise_img.save(buf, format='PNG')
+        buf.seek(0)
+
+        resp = self.client.post('/api/predict', data={'file': (buf, 'noise_test.png')}, content_type='multipart/form-data')
+        self.assertEqual(resp.status_code, 200)
+        res = json.loads(resp.data)
+        self.assertEqual(res["count"], 0)
+        self.assertEqual(res["uncertainty"], "±0")
+
+    def test_adaptive_density_map_integral(self):
+        """Adaptive k-NN Gaussian density map preserves head count integral."""
+        pts = np.array([[50, 50], [55, 60], [60, 52], [120, 140], [125, 148]], dtype=np.float32)
+        dmap = generate_density_map((200, 200), pts, adaptive=True)
+        self.assertAlmostEqual(float(dmap.sum()), 5.0, delta=0.1)
+
+    def test_predictor_aspect_preserving_and_no_area_ratio_bug(self):
+        """Predictor preserves aspect ratio (stride-8 aligned) and avoids 4.6875 scaling distortion."""
+        pred = CrowdDensityPredictor(model_name='MCNN')
+        wide_img = Image.new('RGB', (800, 400), color=(100, 120, 140))
+        tensor, resized = pred.preprocess_image(wide_img, scale_factor=1.0)
+        self.assertEqual(tensor.shape[2] % 8, 0)
+        self.assertEqual(tensor.shape[3] % 8, 0)
+        self.assertAlmostEqual(resized.size[0] / resized.size[1], 2.0, delta=0.05)
+
+    def test_video_predict_endpoint(self):
+        """Regression: /api/predict-video processes MP4 clips cleanly without NameError or file locks."""
+        import cv2, tempfile
+        tmp_vid = os.path.join(tempfile.gettempdir(), 'unit_test_crowd.mp4')
+        vw = cv2.VideoWriter(tmp_vid, cv2.VideoWriter_fourcc(*'mp4v'), 5.0, (160, 120))
+        frame = np.full((120, 160, 3), 120, dtype=np.uint8)
+        for _ in range(6):
+            vw.write(frame)
+        vw.release()
+        try:
+            with open(tmp_vid, 'rb') as f:
+                resp = self.client.post(
+                    '/api/predict-video',
+                    data={'file': (f, 'unit_test_crowd.mp4'), 'sample_interval': '1.0'},
+                    content_type='multipart/form-data'
+                )
+            self.assertEqual(resp.status_code, 200)
+            res = json.loads(resp.data)
+            self.assertTrue(res["success"])
+            self.assertGreaterEqual(res["total_frames_sampled"], 1)
+        finally:
+            if os.path.exists(tmp_vid):
+                os.remove(tmp_vid)
 
 if __name__ == '__main__':
     unittest.main()

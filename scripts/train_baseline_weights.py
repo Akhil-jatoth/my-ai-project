@@ -73,8 +73,9 @@ def train_baseline_weights(epochs=15, batch_size=4):
             )
             cv2.circle(img, (cx, cy), head_r, head_color, -1)
 
-        # Generate ground-truth continuous density map
-        dm = generate_density_map((img_h, img_w), pts)
+        # Generate ground-truth continuous density map (convert (x, y) -> (row, col))
+        rc_pts = pts[:, [1, 0]] if len(pts) > 0 else pts
+        dm = generate_density_map((img_h, img_w), rc_pts)
 
         # Normalize image tensor
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -140,11 +141,14 @@ def train_baseline_weights(epochs=15, batch_size=4):
     meta = {
         "model_architecture": "MCNN",
         "model_name": "MCNN",
+        "dataset": "synthetic_baseline",
+        "synthetic_baseline": True,
+        "verified_real_weights": False,
         "input_resolution": [480, 640],
         "training_epochs": epochs,
         "final_train_loss": round(best_loss, 4),
         "trained_timestamp": datetime.now().isoformat(),
-        "status": "trained",
+        "status": "synthetic_baseline",
         "weights_file": "model/weights.pth"
     }
     with open(os.path.join('model', 'model_metadata.json'), 'w', encoding='utf-8') as f:

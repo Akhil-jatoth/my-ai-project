@@ -99,7 +99,7 @@
                     </div>
 
                     <div id="uploadPanel" class="input-panel">
-                        <p class="input-hint">JPG, PNG, GIF, BMP — max 50 MB</p>
+                        <p class="input-hint">JPG, PNG, WEBP, GIF, BMP — max 50 MB</p>
                         <div class="file-input-wrapper">
                             <input type="file" id="imageInput" accept="image/*" class="file-input">
                             <label for="imageInput" class="file-dropzone" id="fileDropzone">
@@ -523,6 +523,9 @@
                                 <button class="view-btn" data-view="side" id="viewSide">
                                     <i class="fas fa-columns"></i> Side by Side
                                 </button>
+                                <button class="view-btn" data-view="boxes" id="viewBoxes">
+                                    <i class="fas fa-vector-square"></i> Detected Boxes
+                                </button>
                             </div>
                         </div>
 
@@ -582,6 +585,18 @@
                                 </figcaption>
                                 <img id="heatmapImage" src="" alt="Density heatmap overlay">
                             </figure>
+                        </div>
+
+                        <div id="boxesView" class="hidden">
+                            <figure class="image-frame" style="margin: 0;">
+                                <figcaption>
+                                    <i class="fas fa-vector-square"></i>
+                                    <span id="boxesViewCaption">Numbered Detected Heads / People</span>
+                                    <button class="frame-action" id="fullscreenBoxes" title="Fullscreen"><i class="fas fa-expand"></i></button>
+                                </figcaption>
+                                <img id="boxesImage" src="" alt="Detected bounding boxes overlay" style="display: block; width: 100%;">
+                            </figure>
+                            <p id="boxesViewNote" class="compare-hint" style="margin-top: 8px;">Each green box marks one individually counted head or person. When a crowd is too dense/occluded to resolve individual heads, CSRNet density estimation takes over automatically.</p>
                         </div>
 
                         <!-- Interactive Zone Counting Toolbar (Phase 4) -->

@@ -53,8 +53,13 @@ const compareOverlay = document.getElementById('compareOverlay');
 const compareHandle = document.getElementById('compareHandle');
 const sliderView = document.getElementById('sliderView');
 const sideView = document.getElementById('sideView');
+const boxesView = document.getElementById('boxesView');
 const viewSlider = document.getElementById('viewSlider');
 const viewSide = document.getElementById('viewSide');
+const viewBoxes = document.getElementById('viewBoxes');
+const boxesImage = document.getElementById('boxesImage');
+const boxesViewCaption = document.getElementById('boxesViewCaption');
+const boxesViewNote = document.getElementById('boxesViewNote');
 
 const fullscreenModal = document.getElementById('fullscreenModal');
 const modalImage = document.getElementById('modalImage');
@@ -62,6 +67,7 @@ const modalClose = document.getElementById('modalClose');
 const modalBackdrop = document.getElementById('modalBackdrop');
 const fullscreenOriginal = document.getElementById('fullscreenOriginal');
 const fullscreenHeatmap = document.getElementById('fullscreenHeatmap');
+const fullscreenBoxes = document.getElementById('fullscreenBoxes');
 
 const shortcutsModal = document.getElementById('shortcutsModal');
 const shortcutsBtn = document.getElementById('shortcutsBtn');
@@ -182,7 +188,9 @@ function handleFileSelect() {
 }
 
 function isValidImageFile(file) {
-    return ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/bmp'].includes(file.type);
+    const validTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/bmp', 'image/webp'];
+    if (validTypes.includes(file.type)) return true;
+    return /\.(png|jpe?g|gif|bmp|webp)$/i.test(file.name || '');
 }
 
 function displayFileInfo(file) {
@@ -481,6 +489,20 @@ function displayResults(prediction) {
     heatmapImage.src = prediction.heatmap_image;
     sliderOriginal.src = prediction.original_image;
     sliderHeatmap.src = prediction.heatmap_image;
+    if (boxesImage) {
+        if (prediction.annotated_image) {
+            boxesImage.src = prediction.annotated_image;
+            const detCount = prediction.model?.detections_count ?? prediction.count;
+            const engineName = prediction.model?.name || 'Detector';
+            if (boxesViewCaption) boxesViewCaption.textContent = `${detCount} Numbered Detections (${engineName})`;
+            if (boxesViewNote) boxesViewNote.textContent = 'Each green box marks one individually detected head or person so you can visually verify the count.';
+        } else {
+            boxesImage.src = prediction.heatmap_image;
+            const engineName = prediction.model?.name || 'CSRNet (Dense Mode)';
+            if (boxesViewCaption) boxesViewCaption.textContent = `Dense Density Estimation (${engineName})`;
+            if (boxesViewNote) boxesViewNote.textContent = 'Crowd heads are too small or occluded for individual boxes—showing CSRNet spatial density heatmap instead.';
+        }
+    }
     sliderHeatmap.onload = syncCompareImages;
     sliderOriginal.onload = syncCompareImages;
     initCompareSlider();
@@ -692,19 +714,25 @@ document.addEventListener('touchmove', (e) => {
     setSliderPosition(((e.touches[0].clientX - rect.left) / rect.width) * 100);
 });
 
-viewSlider.addEventListener('click', () => {
-    viewSlider.classList.add('active');
-    viewSide.classList.remove('active');
-    sliderView.classList.remove('hidden');
-    sideView.classList.add('hidden');
-});
+function switchVisualizationView(mode) {
+    viewSlider.classList.toggle('active', mode === 'slider');
+    viewSide.classList.toggle('active', mode === 'side');
+    if (viewBoxes) viewBoxes.classList.toggle('active', mode === 'boxes');
 
-viewSide.addEventListener('click', () => {
-    viewSide.classList.add('active');
-    viewSlider.classList.remove('active');
-    sideView.classList.remove('hidden');
-    sliderView.classList.add('hidden');
-});
+    sliderView.classList.toggle('hidden', mode !== 'slider');
+    sideView.classList.toggle('hidden', mode !== 'side');
+    if (boxesView) boxesView.classList.toggle('hidden', mode !== 'boxes');
+
+    if (mode === 'slider') {
+        requestAnimationFrame(syncCompareImages);
+    } else if (mode === 'side' && typeof window.resizeZoneCanvas === 'function') {
+        requestAnimationFrame(window.resizeZoneCanvas);
+    }
+}
+
+viewSlider.addEventListener('click', () => switchVisualizationView('slider'));
+viewSide.addEventListener('click', () => switchVisualizationView('side'));
+if (viewBoxes) viewBoxes.addEventListener('click', () => switchVisualizationView('boxes'));
 
 /* =====================================================
    Charts
@@ -1021,6 +1049,7 @@ function openFullscreen(src) {
 
 fullscreenOriginal.addEventListener('click', () => openFullscreen(originalImage.src));
 fullscreenHeatmap.addEventListener('click', () => openFullscreen(heatmapImage.src));
+if (fullscreenBoxes) fullscreenBoxes.addEventListener('click', () => openFullscreen(boxesImage.src));
 modalClose.addEventListener('click', () => fullscreenModal.classList.add('hidden'));
 modalBackdrop.addEventListener('click', () => fullscreenModal.classList.add('hidden'));
 
@@ -1186,9 +1215,12 @@ function initZoneCanvas() {
     if (!originalImg) return;
 
     function resizeCanvas() {
-        zoneCanvas.width = originalImg.clientWidth || 640;
-        zoneCanvas.height = originalImg.clientHeight || 480;
+        if (originalImg.clientWidth > 0 && originalImg.clientHeight > 0) {
+            zoneCanvas.width = originalImg.clientWidth;
+            zoneCanvas.height = originalImg.clientHeight;
+        }
     }
+    window.resizeZoneCanvas = resizeCanvas;
     originalImg.addEventListener('load', resizeCanvas);
     window.addEventListener('resize', resizeCanvas);
     resizeCanvas();

@@ -16,11 +16,11 @@ matplotlib>=3.7.0
 # ── Utilities ──────────────────────────────────────────────────────────────
 requests>=2.31.0
 
-# ── Deep learning (Torch runtime) ───────────────────────────────────────────
-# Supports both trained MCNN and CSRNet neural inference models
+# ── Deep learning (Torch runtime & Hybrid Person Detector) ──────────────────
+# Supports YOLOv8n person detection + MCNN / CSRNet neural inference models
 torch>=2.0.0
 torchvision>=0.15.0
+ultralytics>=8.0.0
 
-# ── Training only (not needed to run the web app) ─────────────────────────
-# scipy is required by train.py to read .mat annotation files.
-# scipy>=1.11.0
+# ── Scientific / Training utilities ───────────────────────────────────────
+scipy>=1.11.0
